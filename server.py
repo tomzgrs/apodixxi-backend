@@ -1388,6 +1388,10 @@ def detect_provider(url: str) -> str:
     path = (parsed.path or '').lower()
     if host in {'aade.gr', 'www.aade.gr', 'www1.aade.gr'} and path.startswith('/tameiakes/myweb/'):
         return 'aade'
+    if host in {'iview.gr', 'www.iview.gr'} and re.fullmatch(
+        r'/el[0-9]{9}-[a-z0-9-]+', path, re.IGNORECASE
+    ):
+        return 'iview'
     if 'e-invoicing.gr' in url or 'entersoftone.gr' in url:
         # /edocuments/ViewInvoice/ URLs are PEPPOL format (confirmed from HTML structure)
         if 'ct=PEPPOL' in url or 'contentType=PEPPOL' in url or '/edocuments/ViewInvoice/' in url or '/edocuments/viewinvoice/' in url.lower():
@@ -1398,6 +1402,67 @@ def detect_provider(url: str) -> str:
     elif 'epsilondigital' in url or 'epsilonnet.gr' in url:
         return 'epsilon_digital'
     return 'unknown'
+
+
+def parse_iview_receipt(html: str, xml_content: str, source_url: str) -> dict:
+    """Parse iView/Oxygen public receipt pages using their myDATA XML export."""
+    data = parse_mydata_xml(xml_content)
+    soup = BeautifulSoup(html, 'lxml')
+
+    name_node = soup.find(id='company_name')
+    vat_node = soup.find(id='company_afm')
+    store_name = name_node.get_text(' ', strip=True) if name_node else ''
+    page_vat = re.sub(r'\D', '', vat_node.get_text(' ', strip=True)) if vat_node else ''
+    xml_vat = re.sub(r'\D', '', data.get('store_vat', '') or '')
+
+    if page_vat and xml_vat and page_vat != xml_vat:
+        raise HTTPException(status_code=422, detail="Issuer VAT in iView page and XML does not match")
+    if not xml_vat:
+        xml_vat = page_vat
+
+    # The public HTML provides the legal issuer name; the XML is authoritative
+    # for date, receipt lines, VAT and gross totals.
+    data.update({
+        "store_name": store_name,
+        "store_vat": xml_vat,
+        "source_url": source_url,
+        "source_type": "iview",
+        "provider": "iView (Oxygen / myDATA)",
+    })
+
+    try:
+        xml_root = ET.fromstring(xml_content)
+        header = xml_root.find('.//{*}invoiceHeader')
+        if header is not None:
+            series = header.findtext('{*}series', default='').strip()
+            number = header.findtext('{*}aa', default='').strip()
+            if series and number:
+                data["receipt_number"] = f"{series} {number}"
+    except ET.ParseError:
+        # parse_mydata_xml already raises for malformed XML; this is defensive.
+        pass
+
+    return data
+
+
+async def fetch_iview_invoice(url: str) -> dict:
+    """Fetch the public iView page and its same-origin myDATA XML export."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    if host not in {'iview.gr', 'www.iview.gr'} or not re.fullmatch(
+        r'/EL[0-9]{9}-[A-Za-z0-9-]+', parsed.path or '', re.IGNORECASE
+    ):
+        raise HTTPException(status_code=400, detail="Invalid iView receipt URL")
+
+    xml_url = parsed._replace(
+        path=parsed.path.rstrip('/') + '/xml',
+        params='',
+        query='',
+        fragment='',
+    ).geturl()
+    html = await fetch_html(url)
+    xml_content = await fetch_html(xml_url)
+    return parse_iview_receipt(html, xml_content, url)
 
 
 def parse_peppol_xml(xml_content: str, source_url: str) -> dict:
@@ -4005,7 +4070,7 @@ async def import_receipt_from_url(
         return {"status": "webview_required", "url": url, "message": "This receipt requires WebView import. Opening in-app browser..."}
 
     if provider == 'unknown':
-        raise HTTPException(status_code=400, detail="Unknown receipt provider. Supported: aade.gr, e-invoicing.gr, entersoftone.gr, einvoice.impact.gr")
+        raise HTTPException(status_code=400, detail="Unknown receipt provider. Supported: aade.gr, iview.gr, e-invoicing.gr, entersoftone.gr, einvoice.impact.gr")
 
     # Check for duplicate receipt by URL
     if not input.force_import:
@@ -4032,6 +4097,8 @@ async def import_receipt_from_url(
         elif provider == 'aade':
             html = await fetch_html(url)
             receipt_data = parse_aade_receipt(html, url)
+        elif provider == 'iview':
+            receipt_data = await fetch_iview_invoice(url)
         else:
             raise HTTPException(status_code=400, detail="Parser not available for this provider")
     except HTTPException:
@@ -4051,6 +4118,19 @@ async def import_receipt_from_url(
             raise HTTPException(
                 status_code=400,
                 detail="Δεν βρέθηκαν έγκυρα στοιχεία ΑΑΔΕ: επωνυμία, ΑΦΜ εκδότη και συνολικό ποσό.",
+            )
+    elif provider == 'iview':
+        import math
+
+        if (not receipt_data
+                or not receipt_data.get("store_name", "").strip()
+                or not re.fullmatch(r'[0-9]{9}', receipt_data.get("store_vat", ""))
+                or not math.isfinite(receipt_data.get("total", 0))
+                or receipt_data.get("total", 0) <= 0
+                or not receipt_data.get("items")):
+            raise HTTPException(
+                status_code=400,
+                detail="Δεν βρέθηκαν έγκυρα στοιχεία iView: επωνυμία, ΑΦΜ εκδότη, ποσό και προϊόντα.",
             )
     elif not receipt_data or not receipt_data.get("items"):
         raise HTTPException(status_code=400, detail="Could not parse any products from this receipt")
