@@ -352,7 +352,7 @@ export default function CompareScreen() {
                         accessibilityLabel={t('price_history')}
                       >
                         {logoUrl ? (
-                          <Image source={{ uri: logoUrl }} style={styles.storeLogo} resizeMode="contain" />
+                          <Image source={logoUrl} style={styles.storeLogo} resizeMode="contain" />
                         ) : (
                           <View style={[styles.storeIcon, { backgroundColor: getStoreColor(product.store_name) }]}>
                             <Text style={styles.storeIconText}>{getStoreInitial(product.store_name)}</Text>
