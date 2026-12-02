@@ -402,7 +402,7 @@ export default function DashboardScreen() {
                     >
                       {logoUrl ? (
                         <Image 
-                          source={{ uri: logoUrl }} 
+                          source={logoUrl} 
                           style={styles.storeLogo}
                           resizeMode="contain"
                         />
@@ -446,7 +446,7 @@ export default function DashboardScreen() {
                     >
                       {logoUrl ? (
                         <Image 
-                          source={{ uri: logoUrl }} 
+                          source={logoUrl} 
                           style={styles.receiptLogo}
                           resizeMode="contain"
                         />
