@@ -67,7 +67,7 @@ export default function PurchasesScreen() {
       >
         {logoUrl ? (
           <Image 
-            source={{ uri: logoUrl }} 
+            source={logoUrl} 
             style={styles.storeLogo}
             resizeMode="contain"
           />
