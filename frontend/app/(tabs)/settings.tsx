@@ -553,7 +553,7 @@ export default function SettingsScreen() {
               return (
                 <View key={i} style={[styles.storeItem, i === stores.length - 1 && styles.storeItemLast]}>
                   {logoUrl ? (
-                    <Image source={{ uri: logoUrl }} style={styles.storeLogoSmall} resizeMode="contain" />
+                    <Image source={logoUrl} style={styles.storeLogoSmall} resizeMode="contain" />
                   ) : (
                     <View style={[styles.storeDot, { backgroundColor: store.color }]} />
                   )}
