@@ -325,7 +325,7 @@ export default function ReceiptDetailScreen() {
         <View style={styles.storeHeader}>
           {getStoreLogo(receipt.store_name) ? (
             <Image 
-              source={{ uri: getStoreLogo(receipt.store_name)! }} 
+              source={getStoreLogo(receipt.store_name)!} 
               style={styles.storeLogo}
               resizeMode="contain"
             />
