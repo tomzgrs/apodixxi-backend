@@ -1,7 +1,13 @@
+import type { ImageSourcePropType } from 'react-native';
+
 // Store logo URLs mapping
 // Maps store names to their logo image URLs
 
-export const STORE_LOGOS: Record<string, string> = {
+type StoreLogo = string | number;
+
+export const STORE_LOGOS: Record<string, StoreLogo> = {
+  AVIN: require('../assets/images/avin.webp'),
+
   // Major Greek supermarket chains
   "ΜΑΣΟΥΤΗΣ": "https://customer-assets.emergentagent.com/job_deal-finder-396/artifacts/j27j2dvf_1000077071.png",
   "MASOUTIS": "https://customer-assets.emergentagent.com/job_deal-finder-396/artifacts/j27j2dvf_1000077071.png",
@@ -56,21 +62,34 @@ export const STORE_LOGOS: Record<string, string> = {
   "MOUSTAKAS": "https://customer-assets.emergentagent.com/job_deal-finder-396/artifacts/z033hy6d_image.png",
 };
 
-// Get logo URL for a store, returns null if not found
-export function getStoreLogo(storeName: string): string | null {
+// Get a local or remote image source for a store, returns null if not found.
+export function getStoreLogo(storeName: string): ImageSourcePropType | null {
   if (!storeName) return null;
   
-  const nameUpper = storeName.toUpperCase().trim();
+  const normalize = (name: string) => name.normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .trim()
+    .replace(/\s+/g, ' ');
+  const nameUpper = normalize(storeName);
+  if (!nameUpper) return null;
   
   // Direct match
   if (STORE_LOGOS[nameUpper]) {
-    return STORE_LOGOS[nameUpper];
+    const logo = STORE_LOGOS[nameUpper];
+    return typeof logo === 'string' ? { uri: logo } : logo;
   }
   
-  // Partial match
-  for (const [key, url] of Object.entries(STORE_LOGOS)) {
-    if (nameUpper.includes(key) || key.includes(nameUpper)) {
-      return url;
+  // Match complete brand names/tokens, never letters inside an unrelated name.
+  // In particular, the short AB/ΑΒ aliases must not match a person's surname.
+  // Do not reverse the comparison: a fragment of a brand is not a brand.
+  for (const [key, logo] of Object.entries(STORE_LOGOS)) {
+    const escapedKey = normalize(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const brandPattern = new RegExp(
+      `(?:^|[^\\p{L}\\p{N}])${escapedKey}(?=$|[^\\p{L}\\p{N}])`, 'u'
+    );
+    if (brandPattern.test(nameUpper)) {
+      return typeof logo === 'string' ? { uri: logo } : logo;
     }
   }
   
