@@ -80,6 +80,52 @@ const buildExtractionJS = (nonce: string) => String.raw`
       return false;
     }
 
+    async function extractPdfFromPage(rawText, storeVat) {
+      if (!window.location.hostname.toLowerCase().includes('epsilon')) return false;
+      var candidates = [];
+      function addCandidate(value) {
+        if (!value) return;
+        try {
+          var resolved = new URL(value, window.location.href);
+          if (resolved.protocol !== 'blob:' && resolved.origin !== window.location.origin) return;
+          if (candidates.indexOf(resolved.href) < 0) candidates.push(resolved.href);
+        } catch(e) {}
+      }
+      if (/\.pdf(?:[?#]|$)/i.test(window.location.href)) addCandidate(window.location.href);
+      document.querySelectorAll('iframe[src],embed[src],object[data]').forEach(function(node) {
+        addCandidate(node.getAttribute('src') || node.getAttribute('data') || node.getAttribute('href'));
+      });
+      document.querySelectorAll('a[href]').forEach(function(node) {
+        var href = node.getAttribute('href') || '';
+        if (/pdf|download|document|invoice/i.test(href)) addCandidate(href);
+      });
+      try {
+        performance.getEntriesByType('resource').forEach(function(entry) {
+          if (/pdf|download|document|invoice/i.test(entry.name)) addCandidate(entry.name);
+        });
+      } catch(e) {}
+
+      for (var i = 0; i < Math.min(candidates.length, 12); i++) {
+        try {
+          var response = await fetch(candidates[i], { credentials: 'include' });
+          if (!response.ok) continue;
+          var contentLength = parseInt(response.headers.get('content-length') || '0', 10);
+          if (contentLength > 8 * 1024 * 1024) continue;
+          var buffer = await response.arrayBuffer();
+          if (!buffer || buffer.byteLength < 5 || buffer.byteLength > 8 * 1024 * 1024) continue;
+          var bytes = new Uint8Array(buffer);
+          if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== '%PDF') continue;
+          var binary = '';
+          for (var offset = 0; offset < bytes.length; offset += 0x8000) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+          }
+          safePost({type:'pdf', nonce:NONCE, pdf_base64:btoa(binary), raw_text:rawText||'', store_vat:storeVat||''});
+          return true;
+        } catch(e) {}
+      }
+      return false;
+    }
+
     function extractFromTables() {
       var items = [];
       var tables = document.querySelectorAll('table.k-table, table.k-grid-table, table');
@@ -252,7 +298,7 @@ const buildExtractionJS = (nonce: string) => String.raw`
         // VAT is authoritative: epsilonnet/epsilondigital is a shared e-invoicing portal used
         // by many chains (incl. ΚΡΗΤΙΚΟΣ on epsilondigital-3rdpartb), so never guess the store
         // from that hostname - map from the receipt's own VAT instead.
-        var VAT_STORE_MAP={'800764388':'ΣΚΛΑΒΕΝΙΤΗΣ','094247924':'ΚΡΗΤΙΚΟΣ','094025817':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094014249':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094059506':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094062259':'METRO','094063140':'ΜΑΣΟΥΤΗΣ','094063169':'ΜΑΣΟΥΤΗΣ','094116278':'ΓΑΛΑΞΙΑΣ','998771189':'MARKET IN','800469072':'MARKET IN','094384144':'BAZAAR','094288618':'BAZAAR','094357707':'DISCOUNT MARKT'};
+        var VAT_STORE_MAP={'800764388':'ΣΚΛΑΒΕΝΙΤΗΣ','094247924':'ΚΡΗΤΙΚΟΣ','094025817':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094014249':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094059506':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094062259':'METRO','094063140':'ΜΑΣΟΥΤΗΣ','094063169':'ΜΑΣΟΥΤΗΣ','094116278':'ΓΑΛΑΞΙΑΣ','998771189':'MARKET IN','800469072':'MARKET IN','094384144':'BAZAAR','094288618':'BAZAAR','094357707':'DISCOUNT MARKT','094057041':'AVIN'};
         if(result.store_vat&&VAT_STORE_MAP[result.store_vat]) result.store_name=VAT_STORE_MAP[result.store_vat];
 
         var dateMatch=result.raw_text.match(/(\d{1,2}[\-\/\.]\d{1,2}[\-\/\.]\d{2,4})/);
@@ -281,8 +327,11 @@ const buildExtractionJS = (nonce: string) => String.raw`
           var _dt=document.querySelectorAll('table').length;
           var _dr=document.querySelectorAll('tr').length;
           var _dc=document.querySelectorAll('td').length;
-          safePost({type:'error', message:'Δεν βρέθηκαν προϊόντα μετά από '+attempts+' προσπάθειες. Βεβαιωθείτε ότι βλέπετε τα προϊόντα σε πίνακα (όχι PDF). [tables='+_dt+' rows='+_dr+' cells='+_dc+']'});
-          try { document.title = 'APXERR::t'+_dt+'|r'+_dr+'|c'+_dc; } catch(e){}
+          extractPdfFromPage(result.raw_text, result.store_vat).then(function(found) {
+            if (!found) safePost({type:'pdf-unavailable', nonce:NONCE, tables:_dt, rows:_dr, cells:_dc});
+          }).catch(function() {
+            safePost({type:'pdf-unavailable', nonce:NONCE, tables:_dt, rows:_dr, cells:_dc});
+          });
           return;
         }
 
@@ -337,7 +386,7 @@ export default function WebViewImportScreen() {
   const pageUrl = rawUrl || '';
   // Κρύψε την οδηγία/χειρισμό του PDF διακόπτη για Σκλαβενίτη· δείξε την για ΑΒ Βασιλόπουλο (και τα υπόλοιπα).
   const showPdfToggle = !pageUrl.includes('sklavenitis');
-  const { t, lang } = useContext(I18nContext);
+  const { t } = useContext(I18nContext);
   const router = useRouter();
   const webviewRef = useRef<any>(null);
   const [loading, setLoading] = useState(true);
@@ -379,7 +428,7 @@ export default function WebViewImportScreen() {
   };
 
   // Save the extracted data to backend
-  const saveExtractedData = async (data: any) => {
+  const saveExtractedData = useCallback(async (data: any) => {
     try {
       const deviceId = await api.getDeviceId();
       const result = await api.importWebViewData({
@@ -399,7 +448,24 @@ export default function WebViewImportScreen() {
     } catch (e: any) {
       Alert.alert(t('error'), e.message);
     }
-  };
+  }, [pageUrl, router, t]);
+
+  const showManualEntryPath = useCallback((detail?: string) => {
+    const message = detail
+      ? `${detail}\n\n${t('pdf_import_unavailable')}`
+      : t('pdf_import_unavailable');
+    Alert.alert(
+      t('pdf_import_unavailable_title'),
+      message,
+      [
+        { text: t('back'), style: 'cancel' },
+        {
+          text: t('manual_entry'),
+          onPress: () => router.replace('/(tabs)/add?mode=manual'),
+        },
+      ]
+    );
+  }, [router, t]);
 
   const handleExtract = useCallback(() => {
     if (webviewRef.current && !extracting) {
@@ -421,12 +487,8 @@ export default function WebViewImportScreen() {
         const diag = d
           ? `\n\n${t('device_diagnostics')} ${d.attempt || 0} ${t('attempts_word')}, ${d.tables || 0} ${t('tables_word')}${framesTxt}, ${d.bodyLen || 0} ${t('chars_word')}${bridgeTxt}.`
           : t('no_message_from_page');
-        Alert.alert(
-          t('timeout'),
-          t('extraction_timeout_msg') + diag,
-          [{ text: 'OK' }]
-        );
-      }, 25000); // 25 second timeout (πάντα > JS polling 20s)
+        showManualEntryPath(t('extraction_timeout_msg') + diag);
+      }, 90000);
       
       // Store timeout ID to clear it on success
       (webviewRef.current as any)._extractionTimeout = timeoutId;
@@ -444,7 +506,7 @@ export default function WebViewImportScreen() {
           }
         }, 100);
     }
-  }, [extracting, lang]);
+  }, [extracting, showManualEntryPath, t]);
 
   const handleMessage = useCallback(async (event: any) => {
     try {
@@ -510,6 +572,36 @@ export default function WebViewImportScreen() {
           );
         }
         setExtracting(false);
+      } else if (msg.type === 'pdf' && !extracted) {
+        if (!extractionNonceRef.current || msg.nonce !== extractionNonceRef.current) return;
+        extractionNonceRef.current = null;
+        clearExtractionTimeout();
+        setExtracted(true);
+        try {
+          const deviceId = await api.getDeviceId();
+          const result = await api.importEpsilonPdf({
+            device_id: deviceId,
+            url: pageUrl,
+            pdf_base64: msg.pdf_base64,
+          });
+          Alert.alert(
+            t('success'),
+            t('receipt_imported'),
+            [{ text: 'OK', onPress: () => router.replace(`/receipt/${result.receipt.id}`) }]
+          );
+        } catch (error: any) {
+          setExtracted(false);
+          showManualEntryPath(error?.message);
+        } finally {
+          setExtracting(false);
+        }
+      } else if (msg.type === 'pdf-unavailable') {
+        if (!extractionNonceRef.current || msg.nonce !== extractionNonceRef.current) return;
+        extractionNonceRef.current = null;
+        clearExtractionTimeout();
+        setExtracted(false);
+        setExtracting(false);
+        showManualEntryPath();
       } else if (msg.type === 'error') {
         clearExtractionTimeout();
         Alert.alert(t('error'), msg.message);
@@ -518,7 +610,7 @@ export default function WebViewImportScreen() {
     } catch (e) {
       setExtracting(false);
     }
-  }, [extracted, pageUrl, lang, router]);
+  }, [extracted, pageUrl, router, saveExtractedData, showManualEntryPath, t]);
 
   // Κανάλι ΑΝΕΞΑΡΤΗΤΟ από τη γέφυρα postMessage: διαβάζει δεδομένα/σφάλματα/διαγνωστικά από τον τίτλο της σελίδας.
   const handleNavState = useCallback((navState: any) => {
@@ -553,7 +645,7 @@ export default function WebViewImportScreen() {
     } catch (e) {
       // αγνόησε μη έγκυρους τίτλους
     }
-  }, [handleMessage]);
+  }, [handleMessage, t]);
 
   const webViewAvailable = WebView !== null && Platform.OS !== 'web';
 

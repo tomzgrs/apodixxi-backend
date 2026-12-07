@@ -210,6 +210,19 @@ export const api = {
     });
   },
 
+  importEpsilonPdf: async (data: {
+    device_id: string;
+    url: string;
+    pdf_base64: string;
+  }) => {
+    const token = await getStoredToken();
+    return request('/receipts/import-epsilon-pdf', {
+      method: 'POST',
+      headers: token ? { Authorization: 'Bearer ' + token } : {},
+      body: JSON.stringify(data),
+    }, { timeoutMs: 60000 });
+  },
+
   // Export functions (requires auth token)
   checkExportAccess: async (accessToken: string) => {
     const url = `${API_BASE}/export/check-access`;

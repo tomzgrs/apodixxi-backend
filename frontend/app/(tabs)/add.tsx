@@ -1,7 +1,7 @@
-import React, { useContext, useState } from 'react';
+import React, { useContext, useEffect, useState } from 'react';
 import { View, Text, StyleSheet, TextInput, TouchableOpacity, ScrollView, Alert, ActivityIndicator, KeyboardAvoidingView, Platform } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { I18nContext } from '../_layout';
@@ -16,9 +16,14 @@ export default function AddReceiptScreen() {
   const { t } = useContext(I18nContext);
   const { theme, isDark } = useTheme();
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState<Tab>('url');
+  const { mode } = useLocalSearchParams<{ mode?: string }>();
+  const [activeTab, setActiveTab] = useState<Tab>(mode === 'manual' ? 'manual' : 'url');
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (mode === 'manual') setActiveTab('manual');
+  }, [mode]);
 
   // Manual entry state
   const [storeName, setStoreName] = useState('');

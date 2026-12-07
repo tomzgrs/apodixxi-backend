@@ -8,6 +8,7 @@ import os
 import logging
 import re
 import uuid
+import base64
 import aiohttp
 import math
 import smtplib
@@ -28,6 +29,10 @@ from passlib.context import CryptContext
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -320,7 +325,13 @@ class WebViewExtractedData(BaseModel):
     raw_text: str = ""
     items: List[dict] = []
     store_name: str = ""
+    store_vat: str = ""
     found_final_total: float = 0.0  # Final total with VAT found in raw text
+
+class EpsilonPdfImportInput(BaseModel):
+    device_id: str
+    url: str
+    pdf_base64: str
 
 # ── Parsers ──
 
@@ -559,6 +570,44 @@ def get_clean_store_name(vat: str, raw_name: str) -> str:
     
     logger.warning(f"[store-mapping] No match found for VAT: {vat}, raw_name: {raw_name}")
     return "Άγνωστο Κατάστημα"
+
+
+def find_known_store_vat(text: str) -> str:
+    """Find a mapped store VAT anywhere in receipt text, regardless of markup."""
+    if not text:
+        return ""
+    # Allow whitespace-separated digits, but do not join punctuation: decimal
+    # amounts must not accidentally become a VAT number.
+    compact = re.sub(r'(?<=\d)[ \u00a0](?=\d)', '', text)
+    for vat in STORE_VAT_MAPPING:
+        if re.search(r'(?<!\d)' + re.escape(vat) + r'(?!\d)', compact):
+            return vat
+    return ""
+
+
+def find_afm_in_text(text: str) -> str:
+    """Return the first labelled 9-digit VAT found in unstructured receipt text."""
+    if not text:
+        return ""
+    for match in re.finditer(
+        r'(?:Α\.?Φ\.?Μ\.?|ΑΦΜ|AFM|VAT)\.?[:\s]*(?:EL|GR)?\s*(\d[\d\s\.]{7,13}\d)',
+        text,
+        re.IGNORECASE,
+    ):
+        digits = re.sub(r'\D', '', match.group(1))[:9]
+        if len(digits) == 9:
+            return digits
+    return ""
+
+
+def resolve_store_vat(text: str, current_vat: str) -> str:
+    """Prefer a known store VAT in the receipt over a missed or misread VAT."""
+    known = find_known_store_vat(text)
+    if known:
+        return known
+    clean_current = re.sub(r'\D', '', current_vat or '')
+    return clean_current or find_afm_in_text(text)
+
 
 def parse_greek_number(text: str) -> float:
     """Parse Greek-formatted numbers (uses comma as decimal separator)."""
@@ -1032,6 +1081,7 @@ def parse_entersoft(html: str, source_url: str) -> dict:
     if not data["total"] and data["items"]:
         data["total"] = sum(i["total_value"] for i in data["items"])
 
+    data["store_vat"] = resolve_store_vat(soup.get_text(separator=' ', strip=True), data["store_vat"])
     # Use clean store name (VAT mapping or keyword detection)
     data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
 
@@ -1262,6 +1312,7 @@ def parse_impact(html: str, source_url: str) -> dict:
                 max(0, data["subtotal"] - data["total"]), 2
             )
 
+    data["store_vat"] = resolve_store_vat(soup.get_text(separator=' ', strip=True), data["store_vat"])
     # Use clean store name (VAT mapping or keyword detection)
     data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
 
@@ -1385,6 +1436,7 @@ def parse_mydata_xml(xml_content: str) -> dict:
         if v:
             data["vat_total"] = float(v.replace(',', '.'))
 
+    data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
     return data
 
 
@@ -1534,6 +1586,7 @@ def parse_iview_receipt(html: str, xml_content: str, source_url: str) -> dict:
         "source_type": "iview",
         "provider": "iView (Oxygen / myDATA)",
     })
+    data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
 
     try:
         xml_root = ET.fromstring(xml_content)
@@ -1919,13 +1972,14 @@ def parse_peppol_html(html: str, source_url: str) -> dict:
             if not data["discount_total"]:
                 data["discount_total"] = round(sum(i["discount"] for i in _items), 2)
 
+    data["store_vat"] = resolve_store_vat(soup.get_text(separator=' ', strip=True), data["store_vat"])
     # Use clean store name (VAT mapping or keyword detection)
     data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
     
     return data
 
 
-def parse_webview_extracted(raw_text: str, items_from_dom: list, store_hint: str, source_url: str, found_final_total: float = 0.0) -> dict:
+def parse_webview_extracted(raw_text: str, items_from_dom: list, store_hint: str, source_url: str, found_final_total: float = 0.0, store_vat: str = "") -> dict:
     """Parse data extracted from WebView DOM injection (Epsilon Digital pages)."""
     
     # Determine store name from URL if not provided
@@ -1965,15 +2019,20 @@ def parse_webview_extracted(raw_text: str, items_from_dom: list, store_hint: str
 
     lines = raw_text.split('\n') if raw_text else []
 
+    clean_hint_vat = re.sub(r'\D', '', store_vat or '')
+    if len(clean_hint_vat) == 9:
+        data["store_vat"] = clean_hint_vat
+
     # Extract store info from raw text
     for line in lines:
         line = line.strip()
         if not line:
             continue
         # VAT
-        afm_match = re.search(r'(?:Α\.?Φ\.?Μ\.?|ΑΦΜ)\.?:?\s*(\d[\d\s\.]{7,11}\d)', line)
-        if afm_match:
-            data["store_vat"] = re.sub(r'\D', '', afm_match.group(1))[:9]
+        if not data["store_vat"]:
+            afm_match = re.search(r'(?:Α\.?Φ\.?Μ\.?|ΑΦΜ)\.?:?\s*(\d[\d\s\.]{7,11}\d)', line)
+            if afm_match:
+                data["store_vat"] = re.sub(r'\D', '', afm_match.group(1))[:9]
         # Date
         date_match = re.search(r'(\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})', line)
         if date_match and not data["date"]:
@@ -1994,6 +2053,7 @@ def parse_webview_extracted(raw_text: str, items_from_dom: list, store_hint: str
             data["store_name"] = brand
             logger.info(f"[parse_webview_extracted] Store detected from raw_text: {brand}")
 
+    data["store_vat"] = resolve_store_vat(raw_text or '', data["store_vat"])
     # Use clean store name (VAT mapping or keyword detection)
     data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
 
@@ -2119,6 +2179,115 @@ def parse_webview_extracted(raw_text: str, items_from_dom: list, store_hint: str
     # because raw text may contain confusing numbers (e.g., VAT totals, payment amounts)
     # Skip the additional total parsing from raw text
 
+    return data
+
+
+def _parse_epsilon_pdf_items(text: str) -> list:
+    """Read receipt rows from text-based Epsilon PDFs without guessing columns."""
+    # Some Epsilon invoices use the same positional columns as Entersoft's
+    # PDF-preview XHTML; keep that parser as the first, more structured choice.
+    items = _parse_entersoft_items_from_text(text)
+    if items:
+        return items
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    amount = r"\d+(?:,\d{1,4}|\.\d{1,4})?"
+    row_re = re.compile(
+        rf"^(?P<description>.+)\s+(?P<quantity>{amount})\s+"
+        rf"(?P<unit_price>{amount})\s+(?P<total>{amount})\s*(?:€)?$",
+        re.IGNORECASE,
+    )
+    stop_words = ("ΣΥΝΟΛΟ", "ΠΛΗΡΩΤΕΟ", "ΤΕΛΙΚΗ ΑΞΙΑ", "ΦΠΑ", "ΠΛΗΡΩΜΗ")
+    items = []
+    for line in lines:
+        if any(word in line.upper() for word in stop_words):
+            continue
+        match = row_re.match(line)
+        if not match:
+            continue
+        description = match.group("description").strip(" -|")
+        if len(description) < 3 or not re.search(r"[A-Za-zΑ-Ωα-ω]", description):
+            continue
+        quantity = parse_greek_number(match.group("quantity"))
+        unit_price = parse_greek_number(match.group("unit_price"))
+        total = parse_greek_number(match.group("total"))
+        if quantity <= 0 or unit_price < 0 or total <= 0:
+            continue
+        if quantity > 10000 or unit_price > 100000 or total > 100000:
+            continue
+        items.append({
+            "code": "",
+            "description": description,
+            "unit": "ΤΕΜ",
+            "quantity": quantity,
+            "unit_price": unit_price,
+            "pre_discount_value": total,
+            "discount": 0.0,
+            "vat_percent": 0.0,
+            "total_value": total,
+        })
+    return items
+
+
+def parse_epsilon_pdf_receipt(pdf_bytes: bytes, source_url: str) -> dict:
+    """Extract a supported text-based Epsilon PDF and normalize it as a receipt."""
+    if not pdf_bytes.startswith(b"%PDF"):
+        raise ValueError("The page did not provide a readable PDF document.")
+    if PdfReader is None:
+        raise ValueError("PDF text extraction is unavailable. Enter the receipt manually.")
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    if getattr(reader, "is_encrypted", False):
+        raise ValueError("This PDF is password-protected and cannot be read.")
+    if len(reader.pages) > 100:
+        raise ValueError("This PDF has too many pages to process.")
+    text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    if not text.strip():
+        raise ValueError("This PDF contains no selectable text. Enter the receipt manually.")
+
+    vat_match = re.search(
+        r"(?:Α\.?Φ\.?Μ\.?|ΑΦΜ)\.?:?\s*(?:EL)?\s*(\d(?:[\d\s.]{7,11}\d))",
+        text,
+        re.IGNORECASE,
+    )
+    store_vat = re.sub(r"\D", "", vat_match.group(1))[:9] if vat_match else ""
+    store_vat = resolve_store_vat(text, store_vat)
+
+    total = 0.0
+    for line in text.splitlines():
+        normalized = line.upper()
+        if any(label in normalized for label in (
+            "ΤΕΛΙΚΗ ΑΞΙΑ", "ΣΥΝΟΛΟ ΠΛΗΡΩΤΕΟ", "ΠΛΗΡΩΤΕΟ ΠΟΣΟ",
+            "ΠΟΣΟ ΠΛΗΡΩΜΗΣ",
+        )):
+            values = re.findall(r"(?<!\d)\d+(?:[.,]\d{2})(?!\d)", line)
+            if values:
+                total = parse_greek_number(values[-1])
+                if total > 0:
+                    break
+
+    items = _parse_epsilon_pdf_items(text)
+    if not items:
+        raise ValueError(
+            "The PDF opened, but its product rows could not be read. "
+            "Enter the receipt manually."
+        )
+    if total <= 0:
+        total = round(sum(item["total_value"] for item in items), 2)
+
+    data = parse_webview_extracted(
+        raw_text=text,
+        items_from_dom=[
+            {**item, "total": item.get("total_value", 0.0)}
+            for item in items
+        ],
+        store_hint="",
+        source_url=source_url,
+        found_final_total=total,
+        store_vat=store_vat,
+    )
+    if store_vat:
+        data["store_vat"] = store_vat
+        data["store_name"] = get_clean_store_name(store_vat, data.get("store_name", ""))
     return data
 
 
@@ -4442,7 +4611,8 @@ async def import_receipt_from_webview(
         items_from_dom=input.items,
         store_hint=input.store_name,
         source_url=input.url,
-        found_final_total=input.found_final_total
+        found_final_total=input.found_final_total,
+        store_vat=input.store_vat,
     )
 
     if not receipt_data["items"]:
@@ -4467,6 +4637,45 @@ async def import_receipt_from_webview(
     if enriched:
         await db.receipts.update_one({"id": doc["id"]}, {"$set": {"items": enriched}})
 
+    doc.pop("_id", None)
+    return {"status": "success", "receipt": doc}
+
+
+@api_router.post("/receipts/import-epsilon-pdf")
+async def import_receipt_from_epsilon_pdf(
+    input: EpsilonPdfImportInput,
+    current_user: dict = Depends(get_current_user)
+):
+    """Import a PDF read from the authenticated Epsilon WebView session."""
+    if not input.url.startswith("https://"):
+        raise HTTPException(status_code=400, detail="A secure source link is required.")
+    try:
+        pdf_bytes = base64.b64decode(input.pdf_base64, validate=True)
+    except (ValueError, base64.binascii.Error):
+        raise HTTPException(status_code=400, detail="The PDF upload was not valid.")
+    if not pdf_bytes or len(pdf_bytes) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="This PDF is empty or larger than 8 MB.")
+    try:
+        receipt_data = parse_epsilon_pdf_receipt(pdf_bytes, input.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    await apply_personal_store_mapping(receipt_data, current_user)
+    receipt = ReceiptData(device_id=input.device_id, **receipt_data)
+    doc = receipt.dict()
+    doc["user_id"] = current_user.get("_id")
+    doc["user_email"] = (current_user.get("email") or "").lower()
+    await db.receipts.insert_one(doc)
+
+    enriched = await index_products_with_categories(
+        items=receipt_data["items"],
+        store_name=receipt_data["store_name"],
+        store_vat=receipt_data["store_vat"],
+        receipt_date=receipt_data["date"],
+        receipt_id=doc["id"],
+    )
+    if enriched:
+        await db.receipts.update_one({"id": doc["id"]}, {"$set": {"items": enriched}})
     doc.pop("_id", None)
     return {"status": "success", "receipt": doc}
 
