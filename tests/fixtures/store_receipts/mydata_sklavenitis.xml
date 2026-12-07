@@ -1,0 +1,21 @@
+<InvoicesDoc>
+  <invoice>
+    <issuer>
+      <vatNumber>800764388</vatNumber>
+      <name>ΣΚΛΑΒΕΝΙΤΗΣ Α.Ε.</name>
+    </issuer>
+    <invoiceHeader>
+      <invoiceSerialNumber>REDACTED-SYNTHETIC-001</invoiceSerialNumber>
+      <issueDate>2026-11-18</issueDate>
+    </invoiceHeader>
+    <invoiceDetails>
+      <itemDescr>Είδος δοκιμής</itemDescr>
+      <quantity>1</quantity>
+      <netValue>10</netValue>
+      <vatAmount>2.4</vatAmount>
+    </invoiceDetails>
+    <invoiceSummary>
+      <totalGrossValue>12.4</totalGrossValue>
+    </invoiceSummary>
+  </invoice>
+</InvoicesDoc>

@@ -1,0 +1,14 @@
+<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+  xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+  xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
+  <cbc:ID>094384144|2026-11-18|A|1|1|REDACTED-SYNTHETIC-002</cbc:ID>
+  <cbc:IssueDate>2026-11-18</cbc:IssueDate>
+  <cac:AccountingSupplierParty>
+    <cac:Party>
+      <cbc:Name>BAZAAR Α.Ε.</cbc:Name>
+      <cac:PartyTaxScheme>
+        <cbc:CompanyID>EL094384144</cbc:CompanyID>
+      </cac:PartyTaxScheme>
+    </cac:Party>
+  </cac:AccountingSupplierParty>
+</Invoice>

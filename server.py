@@ -572,17 +572,23 @@ def get_clean_store_name(vat: str, raw_name: str) -> str:
     return "Άγνωστο Κατάστημα"
 
 
-def find_known_store_vat(text: str) -> str:
-    """Find a mapped store VAT anywhere in receipt text, regardless of markup."""
+def find_known_store_vats(text: str) -> list[str]:
+    """Find every mapped store VAT in receipt text, regardless of markup."""
     if not text:
-        return ""
+        return []
     # Allow whitespace-separated digits, but do not join punctuation: decimal
     # amounts must not accidentally become a VAT number.
     compact = re.sub(r'(?<=\d)[ \u00a0](?=\d)', '', text)
-    for vat in STORE_VAT_MAPPING:
-        if re.search(r'(?<!\d)' + re.escape(vat) + r'(?!\d)', compact):
-            return vat
-    return ""
+    return [
+        vat for vat in STORE_VAT_MAPPING
+        if re.search(r'(?<!\d)' + re.escape(vat) + r'(?!\d)', compact)
+    ]
+
+
+def find_known_store_vat(text: str) -> str:
+    """Return a known store VAT only when receipt text identifies one candidate."""
+    matches = find_known_store_vats(text)
+    return matches[0] if len(matches) == 1 else ""
 
 
 def find_afm_in_text(text: str) -> str:
@@ -601,11 +607,13 @@ def find_afm_in_text(text: str) -> str:
 
 
 def resolve_store_vat(text: str, current_vat: str) -> str:
-    """Prefer a known store VAT in the receipt over a missed or misread VAT."""
-    known = find_known_store_vat(text)
-    if known:
-        return known
+    """Prefer one known VAT; leave multiple candidates unresolved unless labeled VAT identifies one."""
+    known = find_known_store_vats(text)
     clean_current = re.sub(r'\D', '', current_vat or '')
+    if len(known) == 1:
+        return known[0]
+    if len(known) > 1:
+        return clean_current if clean_current in known else ""
     return clean_current or find_afm_in_text(text)
 
 

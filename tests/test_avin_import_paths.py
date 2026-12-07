@@ -1,4 +1,4 @@
-"""AVIN VAT recognition and receipt-save coverage using isolated server definitions."""
+"""Store VAT recognition and receipt-save coverage using isolated server definitions."""
 import ast
 import asyncio
 import base64
@@ -24,6 +24,9 @@ MYDATA_XML = f"""<InvoicesDoc>
     <invoiceSummary><totalGrossValue>12.40</totalGrossValue></invoiceSummary>
   </invoice>
 </InvoicesDoc>"""
+SKLAVENITIS_MYDATA_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "store_receipts" / "mydata_sklavenitis.xml"
+)
 
 
 class ImportErrorResponse(Exception):
@@ -71,6 +74,7 @@ def load_definitions():
         "get_store_name_from_vat",
         "detect_store_brand",
         "get_clean_store_name",
+        "find_known_store_vats",
         "find_known_store_vat",
         "find_afm_in_text",
         "resolve_store_vat",
@@ -222,6 +226,28 @@ class AvinVatRecognitionTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertEqual(saved["store_name"], "AVIN")
         self.assertEqual(saved["store_vat"], AVIN_VAT)
+
+    def test_xml_upload_saves_mapped_store_name_from_anonymized_fixture(self):
+        receipts = fake_receipt_store()
+        self.ns.update(
+            db=SimpleNamespace(receipts=receipts),
+            apply_personal_store_mapping=AsyncMock(),
+            index_products_with_categories=AsyncMock(return_value=[]),
+            ReceiptData=_SavedReceipt,
+        )
+        uploaded = SimpleNamespace(
+            read=AsyncMock(return_value=SKLAVENITIS_MYDATA_FIXTURE.read_bytes())
+        )
+        user = {"_id": "test-user", "email": "test@example.invalid"}
+
+        result = asyncio.run(
+            self.ns["import_receipt_from_xml"]("test-device", uploaded, user)
+        )
+        saved = receipts.insert_one.await_args.args[0]
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(saved["store_name"], "ΣΚΛΑΒΕΝΙΤΗΣ")
+        self.assertEqual(saved["store_vat"], "800764388")
 
     def test_webview_import_saves_avin_from_vat_hint_without_raw_text_vat(self):
         receipts = fake_receipt_store()

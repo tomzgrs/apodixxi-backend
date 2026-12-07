@@ -298,7 +298,7 @@ const buildExtractionJS = (nonce: string) => String.raw`
         // VAT is authoritative: epsilonnet/epsilondigital is a shared e-invoicing portal used
         // by many chains (incl. ΚΡΗΤΙΚΟΣ on epsilondigital-3rdpartb), so never guess the store
         // from that hostname - map from the receipt's own VAT instead.
-        var VAT_STORE_MAP={'800764388':'ΣΚΛΑΒΕΝΙΤΗΣ','094247924':'ΚΡΗΤΙΚΟΣ','094025817':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094014249':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094059506':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094062259':'METRO','094063140':'ΜΑΣΟΥΤΗΣ','094063169':'ΜΑΣΟΥΤΗΣ','094116278':'ΓΑΛΑΞΙΑΣ','998771189':'MARKET IN','800469072':'MARKET IN','094384144':'BAZAAR','094288618':'BAZAAR','094357707':'DISCOUNT MARKT','094057041':'AVIN'};
+        var VAT_STORE_MAP={'800764388':'ΣΚΛΑΒΕΝΙΤΗΣ','094025817':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094014249':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094059506':'ΑΒ ΒΑΣΙΛΟΠΟΥΛΟΣ','094062259':'METRO','094063140':'ΜΑΣΟΥΤΗΣ','094063169':'ΜΑΣΟΥΤΗΣ','094247924':'ΚΡΗΤΙΚΟΣ','094116278':'ΓΑΛΑΞΙΑΣ','998771189':'MARKET IN','800469072':'MARKET IN','094384144':'BAZAAR','094288618':'BAZAAR','094357707':'DISCOUNT MARKT','996722071':'ΣΥΝ.ΚΑ ΚΡΗΤΗΣ','096070396':'ΣΥΝ.ΚΑ ΚΡΗΤΗΣ','800424460':'LIDL','099326240':'JUMBO','094281307':'MY MARKET','094057041':'AVIN','094021972':'THE MART','094150585':'ΜΟΥΣΤΑΚΑΣ'};
         if(result.store_vat&&VAT_STORE_MAP[result.store_vat]) result.store_name=VAT_STORE_MAP[result.store_vat];
 
         var dateMatch=result.raw_text.match(/(\d{1,2}[\-\/\.]\d{1,2}[\-\/\.]\d{2,4})/);

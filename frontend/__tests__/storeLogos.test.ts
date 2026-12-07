@@ -39,4 +39,15 @@ describe('store logo identity matching', () => {
       expect(getStoreLogo(name)).toEqual(typeof logo === 'string' ? { uri: logo } : logo);
     }
   });
+  test.each([
+    ['ΣΚΛΑΒΕΝΙΤΗΣ', 'ΣΚΛΑΒΕΝΙΤΗΣ'],
+    ['BAZAAR', 'BAZAAR'],
+    ['ΚΡΗΤΙΚΟΣ', 'ΚΡΗΤΙΚΟΣ'],
+    ['MARKET IN', 'MARKET IN'],
+    ['ΣΥΝ.ΚΑ ΚΡΗΤΗΣ', 'ΣΥΝ.ΚΑ'],
+    ['MY MARKET', 'MY MARKET'],
+  ])('has a logo for the store name returned by receipt parsing: %s', (name, brand) => {
+    const logo = STORE_LOGOS[brand];
+    expect(getStoreLogo(name)).toEqual(typeof logo === 'string' ? { uri: logo } : logo);
+  });
 });
