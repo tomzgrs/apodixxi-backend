@@ -1041,6 +1041,20 @@ def parse_entersoft(html: str, source_url: str) -> dict:
     return data
 
 
+def extract_impact_vat_from_url(source_url: str) -> str:
+    """Extract Impact's issuer VAT only from its public receipt URL format."""
+    parsed = urlparse(source_url or "")
+    host = (parsed.hostname or "").lower()
+    if host not in {"einvoice.impact.gr", "www.einvoice.impact.gr"}:
+        return ""
+    match = re.fullmatch(
+        r"/p/EL([0-9]{9})/[^/]+/[^/]+/?",
+        parsed.path or "",
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else ""
+
+
 def parse_impact(html: str, source_url: str) -> dict:
     soup = BeautifulSoup(html, 'lxml')
     data = {
@@ -1068,6 +1082,22 @@ def parse_impact(html: str, source_url: str) -> dict:
             data["store_name"] = span.get_text(strip=True)
         elif parent and 'field-IssuerVATNumber' in parent.get('class', []):
             data["store_vat"] = span.get_text(strip=True)
+
+    # Current Impact pages use field-Vat under the invoice issuer header.
+    raw_vat = (data.get("store_vat") or "").strip()
+    vat_match = re.fullmatch(r"(?:EL\s*)?([0-9]{9})", raw_vat, re.IGNORECASE)
+    if not vat_match:
+        issuer_vat = soup.select_one(
+            "#invoiceHeader .company-info .field-Vat .value"
+        )
+        issuer_vat_text = issuer_vat.get_text(strip=True) if issuer_vat else ""
+        vat_match = re.fullmatch(
+            r"(?:EL\s*)?([0-9]{9})", issuer_vat_text, re.IGNORECASE
+        )
+    if vat_match:
+        data["store_vat"] = vat_match.group(1)
+    else:
+        data["store_vat"] = extract_impact_vat_from_url(source_url)
 
     # If no issuer name, try other patterns
     if not data["store_name"]:
@@ -5372,6 +5402,10 @@ async def request_store_review(
 ):
     """Submit a store for review to be added to the supported list."""
     clean_vat = re.sub(r'\D', '', vat or '')
+    if not re.fullmatch(r'[0-9]{9}', clean_vat):
+        clean_vat = extract_impact_vat_from_url(receipt_url)
+    if re.fullmatch(r'[0-9]{9}', clean_vat):
+        vat = clean_vat
 
     # 1. Already in the hardcoded VAT mapping → no review needed
     if clean_vat and clean_vat in STORE_VAT_MAPPING:
@@ -7709,7 +7743,14 @@ async def approve_store_review(
     
     clean_vat = re.sub(r'\D', '', review.get("vat") or "")
     if not re.fullmatch(r'[0-9]{9}', clean_vat):
-        raise HTTPException(status_code=400, detail="Η έγκριση απαιτεί έγκυρο εννεαψήφιο ΑΦΜ.")
+        clean_vat = extract_impact_vat_from_url(review.get("receipt_url") or "")
+        if re.fullmatch(r'[0-9]{9}', clean_vat):
+            await db.store_review_requests.update_one(
+                {"id": review_id},
+                {"$set": {"vat": clean_vat}},
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Η έγκριση απαιτεί έγκυρο εννεαψήφιο ΑΦΜ.")
 
     # Persist the approved store so it survives restarts...
     await db.approved_stores.update_one(
