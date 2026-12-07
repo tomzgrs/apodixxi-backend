@@ -1055,8 +1055,24 @@ def extract_impact_vat_from_url(source_url: str) -> str:
     return match.group(1) if match else ""
 
 
+def extract_s1ecos_vat_from_url(source_url: str) -> str:
+    """Extract issuer VAT from the two public S1 eInvoice URL formats."""
+    parsed = urlparse(source_url or "")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host == "einvoice-portal.s1ecos.gr":
+        match = re.fullmatch(r"/v/EL([0-9]{9})-[A-Za-z0-9-]+/?", path, re.IGNORECASE)
+    elif host == "einvoice.s1ecos.gr":
+        match = re.fullmatch(r"/p/EL([0-9]{9})/[^/]+/[^/]+/?", path, re.IGNORECASE)
+    else:
+        return ""
+    return match.group(1) if match else ""
+
+
 def parse_impact(html: str, source_url: str) -> dict:
     soup = BeautifulSoup(html, 'lxml')
+    source_host = (urlparse(source_url or "").hostname or "").lower()
+    is_s1ecos_receipt = source_host in {"einvoice-portal.s1ecos.gr", "einvoice.s1ecos.gr"}
     data = {
         "store_name": "",
         "store_address": "",
@@ -1072,7 +1088,7 @@ def parse_impact(html: str, source_url: str) -> dict:
         "net_total": 0.0,
         "source_url": source_url,
         "source_type": "impact",
-        "provider": "Impact/Entersoft One"
+        "provider": "S1 eInvoice" if is_s1ecos_receipt else "Impact/Entersoft One"
     }
 
     # Store name from issuer
@@ -1083,7 +1099,7 @@ def parse_impact(html: str, source_url: str) -> dict:
         elif parent and 'field-IssuerVATNumber' in parent.get('class', []):
             data["store_vat"] = span.get_text(strip=True)
 
-    # Current Impact pages use field-Vat under the invoice issuer header.
+    # Current Impact and S1 pages expose the issuer in field-Vat.
     raw_vat = (data.get("store_vat") or "").strip()
     vat_match = re.fullmatch(r"(?:EL\s*)?([0-9]{9})", raw_vat, re.IGNORECASE)
     if not vat_match:
@@ -1097,7 +1113,10 @@ def parse_impact(html: str, source_url: str) -> dict:
     if vat_match:
         data["store_vat"] = vat_match.group(1)
     else:
-        data["store_vat"] = extract_impact_vat_from_url(source_url)
+        data["store_vat"] = (
+            extract_impact_vat_from_url(source_url)
+            or extract_s1ecos_vat_from_url(source_url)
+        )
 
     # If no issuer name, try other patterns
     if not data["store_name"]:
@@ -1140,9 +1159,11 @@ def parse_impact(html: str, source_url: str) -> dict:
                     vat_cat = 0.0
                     vat_total = 0.0
                     total_val = 0.0
+                    discount_percent = 0.0
 
                     for cell in cells:
                         header = cell.get('data-header', '')
+                        discount_header = header.lower().replace('έ', 'ε')
                         val_span = cell.find('span', class_='value')
                         val_text = val_span.get_text(strip=True) if val_span else cell.get_text(strip=True)
 
@@ -1156,7 +1177,9 @@ def parse_impact(html: str, source_url: str) -> dict:
                             unit_val = val_text
                         elif 'Τιμή' in header:
                             price_val = parse_greek_number(val_text)
-                        elif 'Έκπτ' in header:
+                        elif 'εκπτ' in discount_header and '%' in discount_header:
+                            discount_percent = parse_greek_number(val_text)
+                        elif 'εκπτ' in discount_header:
                             discount_val = parse_greek_number(val_text)
                         elif 'Καθαρή' in header:
                             net_val = parse_greek_number(val_text)
@@ -1168,14 +1191,32 @@ def parse_impact(html: str, source_url: str) -> dict:
                             total_val = parse_greek_number(val_text)
 
                     if desc_val:
-                        vat_pct = {1: 24, 2: 13, 3: 6, 4: 17, 5: 9}.get(int(vat_cat), 0) if vat_cat else 0
+                        vat_rates = {1: 24, 2: 13, 3: 6, 4: 17, 5: 9}
+                        vat_pct = (
+                            float(vat_cat)
+                            if vat_cat in {0, 6, 9, 13, 17, 24}
+                            else vat_rates.get(int(vat_cat), 0)
+                        )
+                        pre_discount_value = net_val + vat_total if net_val else total_val
+                        if discount_percent > 0 and net_val > 0:
+                            if price_val > 0 and qty_val > 0 and vat_pct > 0:
+                                pre_discount_value = round(
+                                    price_val * qty_val / (1 + vat_pct / 100), 2
+                                )
+                            elif discount_percent < 100:
+                                pre_discount_value = round(
+                                    net_val / (1 - discount_percent / 100), 2
+                                )
+                            discount_val = max(
+                                0.0, round(pre_discount_value - net_val, 2)
+                            )
                         item = {
                             "code": code_val,
                             "description": desc_val,
                             "unit": unit_val,
                             "quantity": qty_val if qty_val else 1.0,
                             "unit_price": price_val,
-                            "pre_discount_value": net_val + vat_total if net_val else total_val,
+                            "pre_discount_value": pre_discount_value,
                             "discount": discount_val,
                             "vat_percent": float(vat_pct),
                             "total_value": total_val,
@@ -1195,6 +1236,25 @@ def parse_impact(html: str, source_url: str) -> dict:
                 disc = parse_greek_number(disc)
             net_sum += (pre_disc - disc)
         data["net_total"] = round(net_sum, 2)
+
+        if is_s1ecos_receipt:
+            # S1 product rows show percentages and VAT amounts that do not
+            # reconcile after discounts; invoice summary values are authoritative.
+            for selector, key in (
+                (".field-TotalNetAmount .value", "net_total"),
+                (".field-TotalVATAmount .value", "vat_total"),
+                (".field-TotalGrossValue .value", "total"),
+            ):
+                node = soup.select_one(selector)
+                if node:
+                    data[key] = parse_greek_number(node.get_text(strip=True))
+            data["subtotal"] = round(
+                sum(item["pre_discount_value"] * (1 + item["vat_percent"] / 100)
+                    for item in data["items"]), 2
+            )
+            data["discount_total"] = round(
+                max(0, data["subtotal"] - data["total"]), 2
+            )
 
     # Use clean store name (VAT mapping or keyword detection)
     data["store_name"] = get_clean_store_name(data["store_vat"], data["store_name"])
@@ -1419,6 +1479,14 @@ def detect_provider(url: str) -> str:
     path = (parsed.path or '').lower()
     if host in {'aade.gr', 'www.aade.gr', 'www1.aade.gr'} and path.startswith('/tameiakes/myweb/'):
         return 'aade'
+    if host == 'einvoice-portal.s1ecos.gr' and re.fullmatch(
+        r'/v/el[0-9]{9}-[a-z0-9-]+/?', path, re.IGNORECASE
+    ):
+        return 'impact'
+    if host == 'einvoice.s1ecos.gr' and re.fullmatch(
+        r'/p/el[0-9]{9}/[^/]+/[^/]+/?', path, re.IGNORECASE
+    ):
+        return 'impact'
     if host in {'iview.gr', 'www.iview.gr'} and re.fullmatch(
         r'/el[0-9]{9}-[a-z0-9-]+', path, re.IGNORECASE
     ):
@@ -4101,7 +4169,7 @@ async def import_receipt_from_url(
         return {"status": "webview_required", "url": url, "message": "This receipt requires WebView import. Opening in-app browser..."}
 
     if provider == 'unknown':
-        raise HTTPException(status_code=400, detail="Unknown receipt provider. Supported: aade.gr, iview.gr, e-invoicing.gr, entersoftone.gr, einvoice.impact.gr")
+        raise HTTPException(status_code=400, detail="Unknown receipt provider. Supported: aade.gr, iview.gr, e-invoicing.gr, entersoftone.gr, einvoice.impact.gr, einvoice-portal.s1ecos.gr")
 
     # Check for duplicate receipt by URL
     if not input.force_import:
@@ -5403,7 +5471,10 @@ async def request_store_review(
     """Submit a store for review to be added to the supported list."""
     clean_vat = re.sub(r'\D', '', vat or '')
     if not re.fullmatch(r'[0-9]{9}', clean_vat):
-        clean_vat = extract_impact_vat_from_url(receipt_url)
+        clean_vat = (
+            extract_impact_vat_from_url(receipt_url)
+            or extract_s1ecos_vat_from_url(receipt_url)
+        )
     if re.fullmatch(r'[0-9]{9}', clean_vat):
         vat = clean_vat
 
@@ -7743,7 +7814,11 @@ async def approve_store_review(
     
     clean_vat = re.sub(r'\D', '', review.get("vat") or "")
     if not re.fullmatch(r'[0-9]{9}', clean_vat):
-        clean_vat = extract_impact_vat_from_url(review.get("receipt_url") or "")
+        review_url = review.get("receipt_url") or ""
+        clean_vat = (
+            extract_impact_vat_from_url(review_url)
+            or extract_s1ecos_vat_from_url(review_url)
+        )
         if re.fullmatch(r'[0-9]{9}', clean_vat):
             await db.store_review_requests.update_one(
                 {"id": review_id},
