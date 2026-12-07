@@ -5696,6 +5696,136 @@ async def verify_admin_token(admin_token: str):
     except JWTError:
         return False
 
+
+def unknown_store_receipt_query(clean_vat: str) -> dict:
+    """Match only receipts for this VAT that do not have a recognized store name."""
+    return {
+        "store_vat": clean_vat,
+        "$or": [
+            {"store_name": "Άγνωστο Κατάστημα"},
+            {"store_name": ""},
+            {"store_name": None},
+        ],
+    }
+
+
+async def get_repair_store_name(clean_vat: str):
+    """Resolve a VAT only when it belongs to a trusted, named store mapping."""
+    store_name = STORE_VAT_MAPPING.get(clean_vat)
+    if store_name:
+        return store_name
+
+    approved_name = await find_approved_store(clean_vat)
+    if approved_name and approved_name != f"ΑΦΜ {clean_vat}":
+        return approved_name
+    return None
+
+
+@api_router.get("/admin/receipts/known-store-repair/options")
+async def get_known_store_repair_options(
+    admin_key: str = Query(None),
+    admin_token: str = Query(None),
+):
+    """List trusted named store mappings available for receipt repair (Admin only)."""
+    is_valid = admin_key == ADMIN_PASSWORD
+    if not is_valid and admin_token:
+        is_valid = await verify_admin_token(admin_token)
+    if not is_valid:
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+    stores = {
+        vat: name
+        for vat, name in STORE_VAT_MAPPING.items()
+        if re.fullmatch(r"[0-9]{9}", vat) and name
+    }
+    approved = await db.approved_stores.find({}, {"_id": 0, "vat": 1, "store_name": 1}).to_list(length=None)
+    for store in approved:
+        clean_vat = re.sub(r"\D", "", store.get("vat", "") or "")
+        name = (store.get("store_name") or "").strip()
+        if re.fullmatch(r"[0-9]{9}", clean_vat) and name and clean_vat not in stores:
+            stores[clean_vat] = name
+
+    return {
+        "stores": [
+            {"vat": vat, "store_name": name}
+            for vat, name in sorted(stores.items(), key=lambda item: (item[1].casefold(), item[0]))
+        ]
+    }
+
+
+@api_router.get("/admin/receipts/known-store-repair/preview")
+async def preview_known_store_receipt_repair(
+    vat: str = Query(...),
+    admin_key: str = Query(None),
+    admin_token: str = Query(None),
+):
+    """Preview unknown receipts for one trusted VAT mapping (Admin only)."""
+    is_valid = admin_key == ADMIN_PASSWORD
+    if not is_valid and admin_token:
+        is_valid = await verify_admin_token(admin_token)
+    if not is_valid:
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+    clean_vat = re.sub(r"\D", "", vat or "")
+    if not re.fullmatch(r"[0-9]{9}", clean_vat):
+        raise HTTPException(status_code=400, detail="Invalid VAT number")
+    store_name = await get_repair_store_name(clean_vat)
+    if not store_name:
+        raise HTTPException(status_code=400, detail="VAT is not mapped to a trusted named store")
+
+    query = unknown_store_receipt_query(clean_vat)
+    matching_count = await db.receipts.count_documents(query)
+    sample_documents = await db.receipts.find(
+        query,
+        {"_id": 1, "id": 1, "date": 1, "total": 1, "items": 1},
+    ).sort("date", -1).limit(10).to_list(10)
+    matches = []
+    for receipt in sample_documents:
+        matches.append({
+            "id": str(receipt.get("id") or receipt.get("_id") or ""),
+            "date": receipt.get("date") or "",
+            "total": receipt.get("total") or 0,
+            "product_count": len(receipt.get("items") or []),
+        })
+
+    return {
+        "vat": clean_vat,
+        "store_name": store_name,
+        "matching_count": matching_count,
+        "sample_receipts": matches,
+    }
+
+
+@api_router.post("/admin/receipts/known-store-repair/apply")
+async def apply_known_store_receipt_repair(
+    vat: str = Query(...),
+    admin_key: str = Query(None),
+    admin_token: str = Query(None),
+):
+    """Correct only unknown store names for the selected exact VAT (Admin only)."""
+    is_valid = admin_key == ADMIN_PASSWORD
+    if not is_valid and admin_token:
+        is_valid = await verify_admin_token(admin_token)
+    if not is_valid:
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+    clean_vat = re.sub(r"\D", "", vat or "")
+    if not re.fullmatch(r"[0-9]{9}", clean_vat):
+        raise HTTPException(status_code=400, detail="Invalid VAT number")
+    store_name = await get_repair_store_name(clean_vat)
+    if not store_name:
+        raise HTTPException(status_code=400, detail="VAT is not mapped to a trusted named store")
+
+    result = await db.receipts.update_many(
+        unknown_store_receipt_query(clean_vat),
+        {"$set": {"store_name": store_name}},
+    )
+    return {
+        "vat": clean_vat,
+        "store_name": store_name,
+        "modified_count": result.modified_count,
+    }
+
 # ============ ADMIN RECEIPTS & PRODUCTS EXPORT ============
 
 @api_router.get("/admin/receipts/all")
@@ -6630,6 +6760,22 @@ async def admin_dashboard():
                     <h2>Αποδείξεις</h2>
                     <p>Διαχείριση και εξαγωγή αποδείξεων</p>
                 </div>
+                <div class="card">
+                    <div class="card-header">
+                        <h3>Διόρθωση παλιών αποδείξεων</h3>
+                    </div>
+                    <div class="card-body" style="padding:20px 24px;">
+                        <p style="margin-bottom:14px;color:#6b7280;">Βρείτε αποδείξεις με άγνωστο κατάστημα για ένα γνωστό ΑΦΜ. Η διόρθωση αλλάζει μόνο το όνομα του καταστήματος.</p>
+                        <div class="filters" style="margin-bottom:12px;">
+                            <select class="filter-input" id="repairStoreVat" aria-label="Επιλογή γνωστού καταστήματος" onchange="resetStoreRepairPreview()">
+                                <option value="">Φόρτωση καταστημάτων...</option>
+                            </select>
+                            <button class="btn btn-primary" id="previewStoreRepairButton" onclick="previewStoreRepair()">Προεπισκόπηση</button>
+                            <button class="btn btn-success" id="applyStoreRepairButton" onclick="applyStoreRepair()" disabled>Διόρθωση αποδείξεων</button>
+                        </div>
+                        <div id="storeRepairPreview" aria-live="polite" style="color:#4b5563;"></div>
+                    </div>
+                </div>
                 <div class="filters">
                     <input type="text" class="filter-input" id="filterStore" placeholder="Φίλτρο κατά κατάστημα...">
                     <input type="text" class="filter-input" id="filterUser" placeholder="Φίλτρο κατά device_id...">
@@ -6915,6 +7061,8 @@ async def admin_dashboard():
         const API_BASE = '/api';
         let adminToken = localStorage.getItem('adminToken');
         let currentReceiptsPage = 0;
+        let storeRepairOptionsLoaded = false;
+        let storeRepairPreviewData = null;
         
         // Check if already logged in
         if (adminToken) {
@@ -6979,7 +7127,10 @@ async def admin_dashboard():
                 
                 // Load page data
                 if (page === 'overview') loadOverview();
-                else if (page === 'receipts') loadReceipts();
+                else if (page === 'receipts') {
+                    loadReceipts();
+                    loadStoreRepairOptions();
+                }
                 else if (page === 'store-requests') loadStoreReviews();
                 else if (page === 'users') loadUsers();
                 else if (page === 'promotions') loadPromotions();
@@ -7090,6 +7241,90 @@ async def admin_dashboard():
             }
         }
         
+        async function loadStoreRepairOptions() {
+            if (storeRepairOptionsLoaded) return;
+            const select = document.getElementById('repairStoreVat');
+            try {
+                const res = await apiCall('/admin/receipts/known-store-repair/options');
+                if (!res) return;
+                if (!res.ok) throw new Error('Could not load trusted stores');
+                const data = await res.json();
+                const stores = data.stores || [];
+                select.innerHTML = '<option value="">Επιλέξτε κατάστημα και ΑΦΜ</option>' +
+                    stores.map(store => `<option value="${escapeHtml(store.vat)}">${escapeHtml(store.store_name)} — ${escapeHtml(store.vat)}</option>`).join('');
+                storeRepairOptionsLoaded = true;
+                if (!stores.length) {
+                    document.getElementById('storeRepairPreview').textContent = 'Δεν υπάρχουν γνωστές αντιστοιχίσεις καταστημάτων.';
+                }
+            } catch (err) {
+                select.innerHTML = '<option value="">Δεν ήταν δυνατή η φόρτωση</option>';
+                document.getElementById('storeRepairPreview').textContent = 'Σφάλμα φόρτωσης γνωστών καταστημάτων.';
+            }
+        }
+
+        async function previewStoreRepair() {
+            const vat = document.getElementById('repairStoreVat').value;
+            const result = document.getElementById('storeRepairPreview');
+            const applyButton = document.getElementById('applyStoreRepairButton');
+            storeRepairPreviewData = null;
+            applyButton.disabled = true;
+            if (!vat) {
+                result.textContent = 'Επιλέξτε πρώτα κατάστημα.';
+                return;
+            }
+            result.textContent = 'Αναζήτηση αποδείξεων...';
+            try {
+                const res = await apiCall('/admin/receipts/known-store-repair/preview?vat=' + encodeURIComponent(vat));
+                if (!res) return;
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Η προεπισκόπηση απέτυχε');
+                storeRepairPreviewData = data;
+                applyButton.disabled = data.matching_count === 0;
+                const sampleRows = (data.sample_receipts || []).map(receipt => `
+                    <tr>
+                        <td>${escapeHtml(receipt.id)}</td>
+                        <td>${escapeHtml(receipt.date || '-')}</td>
+                        <td>€${Number(receipt.total || 0).toFixed(2)}</td>
+                        <td>${Number(receipt.product_count || 0)}</td>
+                    </tr>
+                `).join('');
+                result.innerHTML = `
+                    <p style="margin-bottom:12px;">Βρέθηκαν <strong>${Number(data.matching_count)}</strong> αποδείξεις για <strong>${escapeHtml(data.store_name)}</strong> (ΑΦΜ ${escapeHtml(data.vat)}). Παρακάτω εμφανίζονται έως 10 παραδείγματα.</p>
+                    ${sampleRows ? `<div style="overflow-x:auto;"><table><thead><tr><th>ID</th><th>Ημερομηνία</th><th>Σύνολο</th><th>Προϊόντα</th></tr></thead><tbody>${sampleRows}</tbody></table></div>` : ''}
+                    ${data.matching_count === 0 ? '<p>Δεν υπάρχουν αποδείξεις για διόρθωση.</p>' : ''}
+                `;
+            } catch (err) {
+                result.textContent = err.message || 'Σφάλμα κατά την προεπισκόπηση.';
+            }
+        }
+
+        function resetStoreRepairPreview() {
+            storeRepairPreviewData = null;
+            document.getElementById('applyStoreRepairButton').disabled = true;
+            document.getElementById('storeRepairPreview').textContent = '';
+        }
+
+        async function applyStoreRepair() {
+            const preview = storeRepairPreviewData;
+            if (!preview || !preview.matching_count) return;
+            if (!confirm(`Θα διορθωθούν έως ${preview.matching_count} αποδείξεις για ${preview.store_name} (ΑΦΜ ${preview.vat}). Θα αλλάξει μόνο το όνομα καταστήματος. Συνέχεια;`)) return;
+            const result = document.getElementById('storeRepairPreview');
+            const applyButton = document.getElementById('applyStoreRepairButton');
+            applyButton.disabled = true;
+            try {
+                const res = await apiCall('/admin/receipts/known-store-repair/apply?vat=' + encodeURIComponent(preview.vat), { method: 'POST' });
+                if (!res) return;
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Η διόρθωση απέτυχε');
+                storeRepairPreviewData = null;
+                result.textContent = `Διορθώθηκαν ${data.modified_count} αποδείξεις για ${data.store_name}. Τα ποσά, οι ημερομηνίες και τα προϊόντα δεν άλλαξαν.`;
+                loadReceipts();
+            } catch (err) {
+                result.textContent = err.message || 'Σφάλμα κατά τη διόρθωση.';
+                applyButton.disabled = false;
+            }
+        }
+
         function prevReceiptsPage() { currentReceiptsPage--; loadReceipts(); }
         function nextReceiptsPage() { currentReceiptsPage++; loadReceipts(); }
         
@@ -9191,9 +9426,34 @@ app.include_router(no_prefix_router)
 async def root():
     return {"message": "apodixxi API", "version": "1.0.0", "status": "healthy"}
 
+async def update_legacy_avin_receipts():
+    """Correct legacy AVIN identity on receipts and their indexed price rows."""
+    result = await db.receipts.update_many(
+        {
+            "store_vat": "094057041",
+            "store_name": "Άγνωστο Κατάστημα",
+        },
+        {"$set": {"store_name": "AVIN"}},
+    )
+    modified_count = result.modified_count
+    products_result = await db.products.update_many(
+        {
+            "store_vat": "094057041",
+            "store_name": "Άγνωστο Κατάστημα",
+        },
+        {"$set": {"store_name": "AVIN"}},
+    )
+    logger.info(
+        "Corrected legacy AVIN identity on %s receipts and %s indexed products",
+        modified_count,
+        products_result.modified_count,
+    )
+    return modified_count
+
 @app.on_event("startup")
 async def load_approved_stores_on_startup():
     """Warm the approved-stores VAT mapping so admin-approved stores are recognized."""
+    await update_legacy_avin_receipts()
     await refresh_approved_stores()
 
 @app.on_event("shutdown")
