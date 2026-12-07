@@ -515,6 +515,12 @@ def detect_store_brand(store_name: str) -> str:
             return brand
     return ""
 
+
+def is_recognized_mymarket_name(store_name: str) -> bool:
+    """Recognize My Market by issuer name when a branch VAT is not mapped."""
+    return detect_store_brand(store_name) == "MY MARKET"
+
+
 def get_clean_store_name(vat: str, raw_name: str) -> str:
     """
     Get the cleanest store name possible:
@@ -4252,6 +4258,14 @@ async def import_receipt_from_url(
             _personal = await get_personal_vat_mapping(user_id)
             if _clean_vat in _personal:
                 store_recognized = True
+
+    # My Market branches can issue receipts under VAT numbers not yet listed.
+    # The parser already canonicalized the issuer name through known keywords.
+    if not store_recognized and is_recognized_mymarket_name(
+        receipt_data.get("store_name", "")
+    ):
+        receipt_data["store_name"] = "MY MARKET"
+        store_recognized = True
 
     receipt_data["user_email"] = user_email
     receipt_data["receipt_url"] = url
