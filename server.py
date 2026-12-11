@@ -5708,6 +5708,21 @@ async def request_store_review(
         )
     if re.fullmatch(r'[0-9]{9}', clean_vat):
         vat = clean_vat
+    else:
+        if detect_provider(receipt_url) == 'aade':
+            try:
+                aade_data = parse_aade_receipt(await fetch_html(receipt_url), receipt_url)
+                clean_vat = re.sub(r'\D', '', aade_data.get("store_vat", "") or "")
+                if not store_name:
+                    store_name = aade_data.get("store_name", "") or ""
+            except Exception as e:
+                logger.warning(f"[store-review] Could not recover issuer details from AADE receipt: {e}")
+        if not re.fullmatch(r'[0-9]{9}', clean_vat):
+            raise HTTPException(
+                status_code=400,
+                detail="Η αίτηση ελέγχου καταστήματος απαιτεί έγκυρο εννεαψήφιο ΑΦΜ.",
+            )
+        vat = clean_vat
 
     # 1. Already in the hardcoded VAT mapping → no review needed
     if clean_vat and clean_vat in STORE_VAT_MAPPING:
@@ -5728,7 +5743,7 @@ async def request_store_review(
     # 3. Already a pending or approved request for this VAT → avoid duplicate
     if clean_vat:
         existing = await db.store_review_requests.find_one(
-            {"vat": clean_vat, "status": {"": ["pending", "approved"]}},
+            {"vat": clean_vat, "status": {"$in": ["pending", "approved"]}},
             {"_id": 0, "status": 1}
         )
         if existing:
@@ -8285,13 +8300,25 @@ async def approve_store_review(
             extract_impact_vat_from_url(review_url)
             or extract_s1ecos_vat_from_url(review_url)
         )
-        if re.fullmatch(r'[0-9]{9}', clean_vat):
-            await db.store_review_requests.update_one(
-                {"id": review_id},
-                {"$set": {"vat": clean_vat}},
-            )
-        else:
+        recovered_store_name = ""
+        if not re.fullmatch(r'[0-9]{9}', clean_vat) and detect_provider(review_url) == 'aade':
+            try:
+                aade_data = parse_aade_receipt(await fetch_html(review_url), review_url)
+                clean_vat = re.sub(r'\D', '', aade_data.get("store_vat", "") or "")
+                recovered_store_name = aade_data.get("store_name", "") or ""
+            except Exception as e:
+                logger.warning(f"[store-review] Could not recover issuer details for review {review_id}: {e}")
+        if not re.fullmatch(r'[0-9]{9}', clean_vat):
             raise HTTPException(status_code=400, detail="Η έγκριση απαιτεί έγκυρο εννεαψήφιο ΑΦΜ.")
+        review_updates = {"vat": clean_vat}
+        current_store_name = (review.get("store_name") or "").strip()
+        if recovered_store_name and current_store_name in {"", "Άγνωστο Κατάστημα", "Δεν δόθηκε"}:
+            review_updates["store_name"] = recovered_store_name
+            review["store_name"] = recovered_store_name
+        await db.store_review_requests.update_one(
+            {"id": review_id},
+            {"$set": review_updates},
+        )
 
     # Persist the approved store so it survives restarts...
     await db.approved_stores.update_one(
