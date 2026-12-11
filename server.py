@@ -1539,12 +1539,182 @@ def parse_aade_receipt(html: str, source_url: str) -> dict:
     return data
 
 
+def parse_eskap_receipt(html: str, source_url: str) -> dict:
+    """Parse the public ESKAP invoice page and its item table."""
+    import unicodedata
+
+    soup = BeautifulSoup(html, 'lxml')
+    data = {
+        "store_name": "",
+        "store_address": "",
+        "store_vat": "",
+        "receipt_number": "",
+        "date": "",
+        "payment_method": "",
+        "items": [],
+        "subtotal": 0.0,
+        "discount_total": 0.0,
+        "total": 0.0,
+        "vat_total": 0.0,
+        "net_total": 0.0,
+        "source_url": source_url,
+        "source_type": "eskap",
+        "provider": "ESKAP",
+    }
+
+    def normalize_label(value: str) -> str:
+        folded = ''.join(
+            char for char in unicodedata.normalize('NFD', value.casefold())
+            if unicodedata.category(char) != 'Mn'
+        )
+        return re.sub(r'[^a-z0-9α-ω]+', ' ', folded).strip()
+
+    # Keep issuer fields scoped to the issuer section: the page also has a
+    # customer ΑΦΜ, which must never be mistaken for the store's ΑΦΜ.
+    issuer = soup.select_one('.issuer-details')
+    if issuer:
+        issuer_rows = issuer.select('ul.list-unstyled > li')
+        for row in issuer_rows:
+            spans = row.find_all('span', recursive=False)
+            if len(spans) >= 2:
+                label = normalize_label(spans[0].get_text(' ', strip=True))
+                value = spans[1].get_text(' ', strip=True)
+                if label == 'α φ μ' or label == 'αφμ':
+                    vat_match = re.fullmatch(r'(?:EL|GR)?\s*([0-9]{9})', value, re.IGNORECASE)
+                    if vat_match:
+                        data["store_vat"] = vat_match.group(1)
+
+        name_row = issuer.select_one('ul.list-unstyled > li.fw-semibold')
+        if name_row:
+            data["store_name"] = name_row.get_text(' ', strip=True)
+        plain_details = [
+            row.get_text(' ', strip=True)
+            for row in issuer_rows
+            if row.get('class') and 'fw-light' in row.get('class', [])
+            and not row.find_all('span', recursive=False)
+        ]
+        if plain_details:
+            data["store_address"] = plain_details[-1]
+
+    # ESKAP renders labeled fields as adjacent "labels" and "values" lists.
+    labeled_values = {}
+    for label_list in soup.select('ul.labels'):
+        value_list = label_list.find_next_sibling('ul', class_='values')
+        if not value_list:
+            continue
+        labels = [item.get_text(' ', strip=True) for item in label_list.find_all('li', recursive=False)]
+        values = [item.get_text(' ', strip=True) for item in value_list.find_all('li', recursive=False)]
+        for label, value in zip(labels, values):
+            labeled_values[normalize_label(label)] = value
+
+    # The totals section uses two adjacent unclassified lists instead.
+    for label_list in soup.find_all('ul'):
+        labels = [item.get_text(' ', strip=True) for item in label_list.find_all('li', recursive=False)]
+        if not labels or not all(label.endswith(':') for label in labels):
+            continue
+        value_list = label_list.find_next_sibling('ul')
+        if not value_list:
+            continue
+        values = [item.get_text(' ', strip=True) for item in value_list.find_all('li', recursive=False)]
+        for label, value in zip(labels, values):
+            labeled_values[normalize_label(label)] = value
+
+    issue_date = labeled_values.get('ημερομηνια εκδοσης', '')
+    date_match = re.search(r'(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)', issue_date)
+    if date_match:
+        day, month, year = date_match.groups()
+        data["date"] = f"{year}-{int(month):02d}-{int(day):02d}"
+    else:
+        iso_date_match = re.search(r'(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)', issue_date)
+        if iso_date_match:
+            data["date"] = iso_date_match.group(1)
+
+    series = labeled_values.get('σειρα παραστατικου', '').strip()
+    number = labeled_values.get('α α παραστατικου', '').strip()
+    data["receipt_number"] = ' '.join(part for part in (series, number) if part)
+
+    data["payment_method"] = ''
+    for row in soup.find_all('tr'):
+        cells = row.find_all(['td', 'th'], recursive=False)
+        if len(cells) >= 2 and normalize_label(cells[0].get_text(' ', strip=True)) == 'τροπος πληρωμης':
+            data["payment_method"] = cells[1].get_text(' ', strip=True)
+            break
+
+    data["net_total"] = parse_greek_number(labeled_values.get('καθαρη αξια', ''))
+    data["subtotal"] = data["net_total"]
+    data["vat_total"] = parse_greek_number(
+        labeled_values.get('αξια φπα', '') or labeled_values.get('αξια φ π α', '')
+    )
+    data["total"] = (
+        parse_greek_number(labeled_values.get('πληρωτεο', ''))
+        or parse_greek_number(labeled_values.get('συνολικη αξια', ''))
+    )
+
+    product_table = soup.select_one('table.table-striped')
+    if product_table:
+        header_row = product_table.find('thead')
+        header_cells = header_row.find_all(['th', 'td'], recursive=True) if header_row else []
+        if not header_cells:
+            first_row = product_table.find('tr')
+            header_cells = first_row.find_all(['th', 'td'], recursive=False) if first_row else []
+        headers = [normalize_label(cell.get_text(' ', strip=True)) for cell in header_cells]
+
+        def column(*labels):
+            return next((index for index, header in enumerate(headers) if header in labels), None)
+
+        code_col = column('κωδικος')
+        description_col = column('περιγραφη')
+        unit_col = column('μ μ', 'μονάδα', 'μοναδα')
+        quantity_col = column('ποσοτητα')
+        unit_price_col = column('τιμη μοναδος')
+        net_col = column('καθαρη αξια')
+        vat_percent_col = column('φ πα', 'φ π α', 'φπα')
+        total_col = column('συνολικη αξια')
+        discount_col = column('αξια εκπτωσης')
+
+        body = product_table.find('tbody') or product_table
+        for row in body.find_all('tr'):
+            cells = row.find_all('td', recursive=False)
+            if len(cells) != len(headers):
+                continue
+
+            def cell_text(index, default=''):
+                return cells[index].get_text(' ', strip=True) if index is not None and index < len(cells) else default
+
+            description = cell_text(description_col)
+            quantity = parse_greek_number(cell_text(quantity_col))
+            total_value = parse_greek_number(cell_text(total_col))
+            if not description or quantity <= 0 or total_value <= 0:
+                continue
+
+            vat_text = cell_text(vat_percent_col).replace('%', '').strip()
+            item = {
+                "code": cell_text(code_col),
+                "description": description,
+                "unit": cell_text(unit_col),
+                "quantity": quantity,
+                "unit_price": parse_greek_number(cell_text(unit_price_col)),
+                "pre_discount_value": parse_greek_number(cell_text(net_col)),
+                "discount": parse_greek_number(cell_text(discount_col)),
+                "vat_percent": parse_greek_number(vat_text),
+                "total_value": total_value,
+            }
+            data["discount_total"] += item["discount"]
+            data["items"].append(item)
+
+    return data
+
+
 def detect_provider(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or '').lower()
     path = (parsed.path or '').lower()
     if host in {'aade.gr', 'www.aade.gr', 'www1.aade.gr', 'www1.gsis.gr'} and path.startswith('/tameiakes/myweb/'):
         return 'aade'
+    if host in {'eskap.gr', 'www.eskap.gr'} and re.fullmatch(
+        r'/invoice/[a-z0-9_-]{8,128}/?', parsed.path or '', re.IGNORECASE
+    ):
+        return 'eskap'
     if host == 'einvoice-portal.s1ecos.gr' and re.fullmatch(
         r'/v/el[0-9]{9}-[a-z0-9-]+/?', path, re.IGNORECASE
     ):
@@ -4352,7 +4522,7 @@ async def import_receipt_from_url(
         return {"status": "webview_required", "url": url, "message": "This receipt requires WebView import. Opening in-app browser..."}
 
     if provider == 'unknown':
-        raise HTTPException(status_code=400, detail="Unknown receipt provider. Supported: aade.gr, iview.gr, e-invoicing.gr, entersoftone.gr, einvoice.impact.gr, einvoice-portal.s1ecos.gr")
+        raise HTTPException(status_code=400, detail="Unknown receipt provider. Supported: aade.gr, eskap.gr, iview.gr, e-invoicing.gr, entersoftone.gr, einvoice.impact.gr, einvoice-portal.s1ecos.gr")
 
     # Check for duplicate receipt by URL
     if not input.force_import:
@@ -4379,6 +4549,9 @@ async def import_receipt_from_url(
         elif provider == 'aade':
             html = await fetch_html(url)
             receipt_data = parse_aade_receipt(html, url)
+        elif provider == 'eskap':
+            html = await fetch_html(url)
+            receipt_data = parse_eskap_receipt(html, url)
         elif provider == 'iview':
             receipt_data = await fetch_iview_invoice(url)
         else:
@@ -4414,7 +4587,20 @@ async def import_receipt_from_url(
                 status_code=400,
                 detail="Δεν βρέθηκαν έγκυρα στοιχεία iView: επωνυμία, ΑΦΜ εκδότη, ποσό και προϊόντα.",
             )
-    elif not receipt_data or not receipt_data.get("items"):
+    elif provider == 'eskap':
+          import math
+
+          if (not receipt_data
+                  or not receipt_data.get("store_name", "").strip()
+                  or not re.fullmatch(r'[0-9]{9}', receipt_data.get("store_vat", ""))
+                  or not math.isfinite(receipt_data.get("total", 0))
+                  or receipt_data.get("total", 0) <= 0
+                  or not receipt_data.get("items")):
+              raise HTTPException(
+                  status_code=400,
+                  detail="Δεν βρέθηκαν έγκυρα στοιχεία ESKAP: επωνυμία, ΑΦΜ εκδότη, ποσό και προϊόντα.",
+              )
+        elif not receipt_data or not receipt_data.get("items"):
         raise HTTPException(status_code=400, detail="Could not parse any products from this receipt")
 
     # apodixxi+ premium: recognize the store from this user's private VAT list
