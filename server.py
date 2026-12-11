@@ -1543,7 +1543,7 @@ def detect_provider(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or '').lower()
     path = (parsed.path or '').lower()
-    if host in {'aade.gr', 'www.aade.gr', 'www1.aade.gr'} and path.startswith('/tameiakes/myweb/'):
+    if host in {'aade.gr', 'www.aade.gr', 'www1.aade.gr', 'www1.gsis.gr'} and path.startswith('/tameiakes/myweb/'):
         return 'aade'
     if host == 'einvoice-portal.s1ecos.gr' and re.fullmatch(
         r'/v/el[0-9]{9}-[a-z0-9-]+/?', path, re.IGNORECASE
