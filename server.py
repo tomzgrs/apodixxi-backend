@@ -1564,9 +1564,9 @@ def parse_eskap_receipt(html: str, source_url: str) -> dict:
 
     def normalize_label(value: str) -> str:
         folded = ''.join(
-            char for char in unicodedata.normalize('NFD', value.casefold())
+            char for char in unicodedata.normalize('NFD', value.lower())
             if unicodedata.category(char) != 'Mn'
-        )
+        ).replace('ς', 'σ')
         return re.sub(r'[^a-z0-9α-ω]+', ' ', folded).strip()
 
     # Keep issuer fields scoped to the issuer section: the page also has a
@@ -1619,7 +1619,7 @@ def parse_eskap_receipt(html: str, source_url: str) -> dict:
         for label, value in zip(labels, values):
             labeled_values[normalize_label(label)] = value
 
-    issue_date = labeled_values.get('ημερομηνια εκδοσης', '')
+    issue_date = labeled_values.get(normalize_label('ημερομηνια εκδοσης'), '')
     date_match = re.search(r'(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)', issue_date)
     if date_match:
         day, month, year = date_match.groups()
@@ -1636,7 +1636,7 @@ def parse_eskap_receipt(html: str, source_url: str) -> dict:
     data["payment_method"] = ''
     for row in soup.find_all('tr'):
         cells = row.find_all(['td', 'th'], recursive=False)
-        if len(cells) >= 2 and normalize_label(cells[0].get_text(' ', strip=True)) == 'τροπος πληρωμης':
+        if len(cells) >= 2 and normalize_label(cells[0].get_text(' ', strip=True)) == normalize_label('τροπος πληρωμης'):
             data["payment_method"] = cells[1].get_text(' ', strip=True)
             break
 
@@ -1660,7 +1660,8 @@ def parse_eskap_receipt(html: str, source_url: str) -> dict:
         headers = [normalize_label(cell.get_text(' ', strip=True)) for cell in header_cells]
 
         def column(*labels):
-            return next((index for index, header in enumerate(headers) if header in labels), None)
+            normalized_labels = {normalize_label(label) for label in labels}
+            return next((index for index, header in enumerate(headers) if header in normalized_labels), None)
 
         code_col = column('κωδικος')
         description_col = column('περιγραφη')
@@ -5895,14 +5896,16 @@ async def request_store_review(
     if re.fullmatch(r'[0-9]{9}', clean_vat):
         vat = clean_vat
     else:
-        if detect_provider(receipt_url) == 'aade':
+        review_provider = detect_provider(receipt_url)
+        if review_provider in {'aade', 'eskap'}:
             try:
-                aade_data = parse_aade_receipt(await fetch_html(receipt_url), receipt_url)
-                clean_vat = re.sub(r'\D', '', aade_data.get("store_vat", "") or "")
+                html = await fetch_html(receipt_url)
+                parsed_review = parse_aade_receipt(html, receipt_url) if review_provider == 'aade' else parse_eskap_receipt(html, receipt_url)
+                clean_vat = re.sub(r'\D', '', parsed_review.get("store_vat", "") or "")
                 if not store_name:
-                    store_name = aade_data.get("store_name", "") or ""
+                    store_name = parsed_review.get("store_name", "") or ""
             except Exception as e:
-                logger.warning(f"[store-review] Could not recover issuer details from AADE receipt: {e}")
+                logger.warning(f"[store-review] Could not recover issuer details from {review_provider} receipt: {e}")
         if not re.fullmatch(r'[0-9]{9}', clean_vat):
             raise HTTPException(
                 status_code=400,
@@ -8487,11 +8490,13 @@ async def approve_store_review(
             or extract_s1ecos_vat_from_url(review_url)
         )
         recovered_store_name = ""
-        if not re.fullmatch(r'[0-9]{9}', clean_vat) and detect_provider(review_url) == 'aade':
+        review_provider = detect_provider(review_url)
+        if not re.fullmatch(r'[0-9]{9}', clean_vat) and review_provider in {'aade', 'eskap'}:
             try:
-                aade_data = parse_aade_receipt(await fetch_html(review_url), review_url)
-                clean_vat = re.sub(r'\D', '', aade_data.get("store_vat", "") or "")
-                recovered_store_name = aade_data.get("store_name", "") or ""
+                html = await fetch_html(review_url)
+                parsed_review = parse_aade_receipt(html, review_url) if review_provider == 'aade' else parse_eskap_receipt(html, review_url)
+                clean_vat = re.sub(r'\D', '', parsed_review.get("store_vat", "") or "")
+                recovered_store_name = parsed_review.get("store_name", "") or ""
             except Exception as e:
                 logger.warning(f"[store-review] Could not recover issuer details for review {review_id}: {e}")
         if not re.fullmatch(r'[0-9]{9}', clean_vat):
