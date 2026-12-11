@@ -4588,19 +4588,19 @@ async def import_receipt_from_url(
                 detail="Δεν βρέθηκαν έγκυρα στοιχεία iView: επωνυμία, ΑΦΜ εκδότη, ποσό και προϊόντα.",
             )
     elif provider == 'eskap':
-          import math
+        import math
 
-          if (not receipt_data
-                  or not receipt_data.get("store_name", "").strip()
-                  or not re.fullmatch(r'[0-9]{9}', receipt_data.get("store_vat", ""))
-                  or not math.isfinite(receipt_data.get("total", 0))
-                  or receipt_data.get("total", 0) <= 0
-                  or not receipt_data.get("items")):
-              raise HTTPException(
-                  status_code=400,
-                  detail="Δεν βρέθηκαν έγκυρα στοιχεία ESKAP: επωνυμία, ΑΦΜ εκδότη, ποσό και προϊόντα.",
-              )
-        elif not receipt_data or not receipt_data.get("items"):
+        if (not receipt_data
+                or not receipt_data.get("store_name", "").strip()
+                or not re.fullmatch(r'[0-9]{9}', receipt_data.get("store_vat", ""))
+                or not math.isfinite(receipt_data.get("total", 0))
+                or receipt_data.get("total", 0) <= 0
+                or not receipt_data.get("items")):
+            raise HTTPException(
+                status_code=400,
+                detail="Δεν βρέθηκαν έγκυρα στοιχεία ESKAP: επωνυμία, ΑΦΜ εκδότη, ποσό και προϊόντα.",
+            )
+    elif not receipt_data or not receipt_data.get("items"):
         raise HTTPException(status_code=400, detail="Could not parse any products from this receipt")
 
     # apodixxi+ premium: recognize the store from this user's private VAT list
